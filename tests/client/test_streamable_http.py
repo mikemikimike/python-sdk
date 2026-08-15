@@ -608,6 +608,19 @@ class _DyingSSEStream(httpx2.AsyncByteStream):
         pass
 
 
+class _PrimingSSEStream(httpx2.AsyncByteStream):
+    """Emits an id-bearing SSE event without a JSON-RPC response, then ends."""
+
+    def __init__(self, event_id: str) -> None:
+        self._event = f"id: {event_id}\n\n".encode()
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield self._event
+
+    async def aclose(self) -> None:
+        pass
+
+
 @pytest.mark.anyio
 async def test_a_non_resumable_sse_drop_resolves_the_request_with_an_error() -> None:
     """A per-request SSE stream that dies having carried no event ids can never deliver its
@@ -630,6 +643,36 @@ async def test_a_non_resumable_sse_drop_resolves_the_request_with_an_error() -> 
     assert isinstance(reply.message, JSONRPCError)
     assert reply.message.id == "listen-1"
     assert reply.message.error.code == CONNECTION_CLOSED
+
+
+@pytest.mark.anyio
+async def test_empty_resumable_sse_reconnects_count_toward_the_request_budget() -> None:
+    """A clean EOF after an id-only event consumes the request's reconnect budget."""
+    streams: list[httpx2.AsyncByteStream] = [
+        _PrimingSSEStream("evt-1"),
+        _PrimingSSEStream("evt-2"),
+    ]
+    last_event_ids: list[str] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        last_event_ids.append(request.headers["last-event-id"])
+        return httpx2.Response(200, headers={"content-type": "text/event-stream"}, stream=streams.pop(0))
+
+    transport = StreamableHTTPTransport("http://test/mcp")
+    send, receive = create_context_streams[SessionMessage | Exception](1)
+    with anyio.fail_after(5):
+        async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http:
+            await transport._handle_reconnection(  # pyright: ignore[reportPrivateUsage]
+                _abandoned_request_context(http, send), "evt-0", None
+            )
+            reply = await receive.receive()
+
+    assert isinstance(reply, SessionMessage)
+    assert isinstance(reply.message, JSONRPCError)
+    assert reply.message.error.code == CONNECTION_CLOSED
+    assert last_event_ids == ["evt-0", "evt-1"]
+    send.close()
+    receive.close()
 
 
 class _DeliverOnCommandSSEStream(httpx2.AsyncByteStream):
