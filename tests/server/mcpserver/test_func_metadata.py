@@ -17,6 +17,32 @@ from mcp.server.mcpserver.exceptions import InvalidSignature
 from mcp.server.mcpserver.utilities.func_metadata import func_metadata
 
 
+def test_docstring_parameter_descriptions_are_added_to_schema() -> None:
+    def tool(name: str, count: int = 1) -> None:
+        """Describe a tool.
+
+        Args:
+            name: The name to greet.
+            count: Number of greetings.
+        """
+
+    schema = func_metadata(tool, structured_output=False).arg_model.model_json_schema()
+    assert schema["properties"]["name"]["description"] == "The name to greet."
+    assert schema["properties"]["count"]["description"] == "Number of greetings."
+
+
+def test_annotated_description_takes_precedence_over_docstring() -> None:
+    def tool(name: Annotated[str, Field(description="Annotation wins")]) -> None:
+        """Describe a tool.
+
+        Args:
+            name: The docstring description.
+        """
+
+    schema = func_metadata(tool, structured_output=False).arg_model.model_json_schema()
+    assert schema["properties"]["name"]["description"] == "Annotation wins"
+
+
 class SomeInputModelA(BaseModel):
     pass
 

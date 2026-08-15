@@ -1,6 +1,7 @@
 import functools
 import inspect
 import json
+import logging
 from collections.abc import Awaitable, Callable, Sequence
 from itertools import chain
 from types import GenericAlias
@@ -9,6 +10,7 @@ from typing import Annotated, Any, Union, cast, get_args, get_origin, get_type_h
 import anyio
 import anyio.to_thread
 import pydantic_core
+from griffe import Docstring, DocstringSectionKind, Parser
 from mcp_types import CallToolResult, ContentBlock, InputRequiredResult, TextContent
 from pydantic import BaseModel, ConfigDict, Field, PydanticUserError, WithJsonSchema, create_model
 from pydantic.fields import FieldInfo
@@ -27,6 +29,35 @@ from mcp.server.mcpserver.utilities.logging import get_logger
 from mcp.server.mcpserver.utilities.types import Audio, Image
 
 logger = get_logger(__name__)
+
+logging.getLogger("griffe").setLevel(logging.ERROR)
+
+
+def _extract_param_descriptions(func: Callable[..., Any]) -> dict[str, str]:
+    """Extract parameter descriptions from Google, NumPy, or Sphinx docstrings."""
+    doc = inspect.getdoc(func)
+    if not doc:
+        return {}
+    best: dict[str, str] = {}
+    for parser in (Parser.google, Parser.numpy, Parser.sphinx):
+        try:
+            sections = Docstring(doc).parse(parser)
+        except Exception:  # pragma: no cover - malformed docs must not break registration
+            continue
+        descriptions = {
+            parameter.name: parameter.description.strip()
+            for section in sections
+            if section.kind is DocstringSectionKind.parameters
+            for parameter in section.value
+            if parameter.description
+        }
+        if len(descriptions) > len(best):
+            best = descriptions
+    return best
+
+
+def _has_field_description(annotation: Any) -> bool:
+    return any(isinstance(meta, FieldInfo) and meta.description for meta in getattr(annotation, "__metadata__", ()))
 
 
 def _is_input_required_type(obj: Any) -> bool:
@@ -236,6 +267,7 @@ def func_metadata(
         # model_rebuild right before using it 🤷
         raise InvalidSignature(f"Unable to evaluate type annotations for callable {func.__name__!r}") from e
     params = sig.parameters
+    param_descriptions = _extract_param_descriptions(func)
     dynamic_pydantic_model_params: dict[str, Any] = {}
     for param in params.values():
         if param.name.startswith("_"):  # pragma: no cover
@@ -248,8 +280,15 @@ def func_metadata(
         field_kwargs: dict[str, Any] = {}
         field_metadata: list[Any] = []
 
+        doc_description = param_descriptions.get(param.name)
+        if doc_description and not _has_field_description(param.annotation):
+            field_kwargs["description"] = doc_description
+
         if param.annotation is inspect.Parameter.empty:
-            field_metadata.append(WithJsonSchema({"title": param.name, "type": "string"}))
+            schema: dict[str, Any] = {"title": param.name, "type": "string"}
+            if doc_description:
+                schema["description"] = doc_description
+            field_metadata.append(WithJsonSchema(schema))
         # Check if the parameter name conflicts with BaseModel attributes
         # This is necessary because Pydantic warns about shadowing parent attributes
         if hasattr(BaseModel, field_name) and callable(getattr(BaseModel, field_name)):
